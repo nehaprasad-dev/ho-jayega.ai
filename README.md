@@ -25,6 +25,7 @@ The assistant does not make up facts about you. If it is asked for more than you
 | **Saaras v4** (speech to text) | Hears your spoken request, and hears every reply from the other person during the call. |
 | **Sarvam 105B** (chat) | Plans the call, decides each next line, translates each line for you, and writes the final result. |
 | **Bulbul** (text to speech) | Speaks the assistant's lines in the other person's language, and reads the result back to you. |
+| **Mayura** (translation) | Translates the other person's line for you when the chat model has not already done it. |
 
 It works in 11 languages: Hindi, Marathi, Kannada, Tamil, Telugu, Bengali, Gujarati, Malayalam, Punjabi, Odia and English.
 

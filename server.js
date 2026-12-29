@@ -77,6 +77,18 @@ async function speak(text, lang) {
   return data.audios?.[0] || '';
 }
 
+// Mayura: translation, used when the model did not translate a line itself.
+async function translate(text, from, to) {
+  if (from === to) return '';
+  try {
+    const data = await sarvam('/translate', json({ input: text.slice(0, 900), source_language_code: from, target_language_code: to, model: 'mayura:v1' }));
+    return (data.translated_text || '').trim();
+  } catch (err) {
+    console.error('translate failed:', err.message);
+    return '';
+  }
+}
+
 // Sarvam 105B: returns a parsed JSON object.
 async function think(model, system, user, maxTokens = 1500) {
   const body = {
@@ -97,8 +109,15 @@ async function think(model, system, user, maxTokens = 1500) {
     delete body.reasoning_effort;
     data = await sarvam('/v2/chat/completions', json(body, headers));
   }
-  const content = data.choices?.[0]?.message?.content || '';
-  return parseObject(content);
+  let choice = data.choices?.[0];
+  if (!choice?.message?.content) {
+    // Reasoning can use up the whole budget and leave no answer. Ask again with more room.
+    console.error(`empty reply from ${model}: finish=${choice?.finish_reason} usage=${JSON.stringify(data.usage || {})}`);
+    body.max_tokens = Math.max(4000, maxTokens * 3);
+    data = await sarvam('/v2/chat/completions', json(body, headers));
+    choice = data.choices?.[0];
+  }
+  return parseObject(choice?.message?.content || '');
 }
 
 function json(body, headers = {}) {
@@ -145,6 +164,9 @@ async function nextLine(call) {
   const system = [
     `You are "Ho Jayega", an AI assistant on a live phone call. You are calling a ${call.plan.callee} for ${call.userName}.`,
     `Speak only ${their}, the way people speak it on the phone: short, polite, everyday words. One or two sentences per turn.`,
+    'You speak with a woman\'s voice, so use feminine verb forms for yourself.',
+    `The person on the line is the ${call.plan.callee}. Talk to them directly, as "you", and ask them for what ${call.userName} needs.`,
+    `${call.userName} is the customer. The ${call.plan.callee} is the one who does the work or comes over. Never mix the two up.`,
     `Your first line must say that you are an AI assistant calling for ${call.userName}, then say why you are calling.`,
     `Goal: ${call.plan.goal}`,
     `You must find out: ${call.plan.must_get.join('; ') || 'whether they can do it'}`,
@@ -158,16 +180,22 @@ async function nextLine(call) {
     '- When you have every answer, or they clearly refuse, repeat what was agreed in one sentence, thank them, and end.',
     'Return JSON only, with these keys:',
     `"say": your next line, in ${their}, in its own script.`,
-    `"meaning": the same line in ${mine}.`,
-    `"heard_meaning": what the other person just said, in ${mine}. Empty string if they have not spoken yet.`,
+    `"meaning": the same line translated into ${mine}.`,
+    `"heard_meaning": what the other person just said, translated into ${mine}. Never leave it in ${their}. Empty string if they have not spoken yet.`,
     '"done": true only if this line ends the call.',
   ].join('\n');
   const heard = call.turns.map((t) => `${t.who === 'agent' ? 'YOU' : 'THEM'}: ${t.text}`).join('\n');
   const user = heard ? `The call so far:\n${heard}\n\nWrite your next line.` : 'The call has just been answered. Write your first line.';
-  const out = await think(TALK_MODEL, system, user, 1000);
-  const say = str(out.say) || str(out._text);
+  let out, say = '';
+  for (let attempt = 0; attempt < 3 && !say; attempt++) {
+    out = await think(TALK_MODEL, system, user, 1000);
+    say = str(out.say) || str(out._text);
+    if (say && !speakable(say, call.theirLang)) say = ''; // wrong script: Bulbul would refuse it
+    if (!say) console.error('no usable line in model output, asking again:', JSON.stringify(out).slice(0, 400));
+  }
   if (!say) throw fail(502, 'The model returned an empty line.');
-  return { say, meaning: str(out.meaning), heardMeaning: str(out.heard_meaning), done: out.done === true };
+  const inMine = (text) => (speakable(text, call.userLang) ? text : ''); // hide a meaning that came back untranslated
+  return { say, meaning: inMine(str(out.meaning)), heardMeaning: inMine(str(out.heard_meaning)), done: out.done === true };
 }
 
 async function report(call) {
@@ -271,7 +299,7 @@ const routes = [
       const them = { who: 'them', text: heard.text || '[could not hear anything]', meaning: '', at: Date.now() };
       call.turns.push(them);
       const line = await nextLine(call);
-      them.meaning = heard.text ? line.heardMeaning : '';
+      them.meaning = heard.text ? (line.heardMeaning || await translate(heard.text, call.theirLang, call.userLang)) : '';
       call.turns.push({ who: 'agent', text: line.say, meaning: line.meaning, at: Date.now() });
       const replies = call.turns.filter((t) => t.who === 'them').length;
       const done = line.done || replies >= MAX_TURNS;
@@ -361,6 +389,14 @@ function fail(status, message, upstream) {
   err.status = status;
   err.upstream = upstream;
   return err;
+}
+
+// True when the text is mostly in the script that language is written in.
+function speakable(text, lang) {
+  const letters = text.replace(/[^\p{L}]/gu, '');
+  if (!letters) return false;
+  const latin = letters.replace(/[^A-Za-z]/g, '').length / letters.length;
+  return lang === 'en-IN' ? latin > 0.6 : latin < 0.7;
 }
 
 function str(v) { return typeof v === 'string' ? v.trim() : ''; }
