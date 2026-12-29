@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Incoming call · Ho Jayega</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="phone">
+  <div class="screen">
+    <div class="from" id="from">Incoming call</div>
+    <h1>Ho Jayega<span>.</span></h1>
+    <div class="for" id="for">&nbsp;</div>
+
+    <div class="orb" id="orb"></div>
+    <div class="state" id="state">&nbsp;</div>
+    <div class="caption" id="caption"></div>
+
+    <div class="calls">
+      <button class="answer" id="answer">Answer</button>
+      <button class="sendnow" id="sendnow" hidden>I'm done speaking</button>
+      <button class="hang" id="hang" hidden>End call</button>
+    </div>
+    <div class="note">This is an AI assistant calling for someone. Speak normally after it finishes talking.</div>
+  </div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const id = location.pathname.split('/').pop();
+const player = new Audio();
+let stream, analyser, recorder, stopListening = null, ended = false;
+
+async function api(path, options) {
+  const res = await fetch('/api/calls/' + id + path, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Something went wrong.');
+  return data;
+}
+
+function show(mode, text) {
+  $('orb').className = 'orb ' + mode;
+  $('state').textContent = text;
+}
+
+(async () => {
+  try {
+    const call = await api('');
+    $('for').textContent = 'calling for ' + call.userName + ' · ' + call.theirLangName;
+    if (call.status === 'done' || call.status === 'wrapping') over('This call has ended.');
+  } catch (err) { over(err.message); }
+})();
+
+$('answer').onclick = async () => {
+  $('answer').hidden = true;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  } catch { return over('The call needs your microphone. Allow it and reload.'); }
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  analyser = ctx.createAnalyser();
+  analyser.fftSize = 1024;
+  ctx.createMediaStreamSource(stream).connect(analyser);
+
+  $('from').textContent = 'On call';
+  $('hang').hidden = false;
+  show('thinking', 'Connecting…');
+  try {
+    let line = await api('/answer', { method: 'POST' });
+    while (!ended) {
+      await say(line);
+      if (line.done || ended) break;
+      const voice = await listen();
+      if (ended) break;
+      show('thinking', '…');
+      line = await api('/turn', { method: 'POST', headers: { 'Content-Type': voice.type || 'audio/webm' }, body: voice });
+    }
+    if (!ended) over('Call ended. Thank you.');
+  } catch (err) { over(err.message); }
+};
+
+function say(line) {
+  return new Promise((resolve) => {
+    $('caption').textContent = line.say;
+    show('speaking', 'Speaking');
+    if (!line.audio) return setTimeout(resolve, 2500);
+    player.src = 'data:audio/mpeg;base64,' + line.audio;
+    player.onended = resolve;
+    player.onerror = resolve;
+    player.play().catch(() => setTimeout(resolve, 2500));
+  });
+}
+
+function loudness() {
+  const data = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(data);
+  let sum = 0;
+  for (const v of data) sum += v * v;
+  return Math.sqrt(sum / data.length);
+}
+
+// Record one reply. Stops by itself after the person goes quiet, so it feels like a call.
+function listen() {
+  return new Promise((resolve) => {
+    const chunks = [];
+    recorder = new MediaRecorder(stream);
+    recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+    recorder.onstop = () => {
+      clearInterval(watch);
+      $('sendnow').hidden = true;
+      stopListening = null;
+      resolve(new Blob(chunks, { type: recorder.mimeType }));
+    };
+    recorder.start();
+    show('listening', 'Listening');
+    $('sendnow').hidden = false;
+
+    const began = performance.now();
+    let floor = 1, spoke = false, loudFor = 0, quietSince = 0, last = began;
+    const stop = () => recorder.state !== 'inactive' && recorder.stop();
+    stopListening = stop;
+    const watch = setInterval(() => {
+      const now = performance.now(), level = loudness(), step = now - last;
+      last = now;
+      if (now - began < 350) { floor = Math.min(floor, level); return; } // learn the room's noise first
+      const bar = Math.max(0.02, floor * 3.5);
+      if (level > bar) { loudFor += step; quietSince = 0; if (loudFor > 150) spoke = true; }
+      else if (spoke) { quietSince = quietSince || now; if (now - quietSince > 1400) stop(); }
+      if (now - began > 25000) stop();            // Saaras takes up to 30 seconds per request
+      if (!spoke && now - began > 12000) stop();  // nobody spoke: let the assistant ask again
+    }, 60);
+  });
+}
+
+$('sendnow').onclick = () => stopListening && stopListening();
+
+$('hang').onclick = async () => {
+  ended = true;
+  player.pause();
+  if (stopListening) stopListening();
+  api('/hangup', { method: 'POST' }).catch(() => {});
+  over('Call ended.');
+};
+
+function over(text) {
+  ended = true;
+  show('', text);
+  $('from').textContent = 'Call ended';
+  $('answer').hidden = true; $('sendnow').hidden = true; $('hang').hidden = true;
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+}
+</script>
+</body>
+</html>

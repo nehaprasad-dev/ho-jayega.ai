@@ -1,0 +1,12 @@
+{
+  "name": "ho-jayega",
+  "version": "0.1.0",
+  "description": "Tell it the call you keep avoiding. It does the talking, in their language.",
+  "private": true,
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server.js",
+    "check": "node scripts/check.js"
+  }
+}

@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ho Jayega</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">Ho Jayega<span>.</span></div>
+      <div class="tag">Tell me the call you keep avoiding. I'll do the talking, in their language.</div>
+    </header>
+
+    <div class="grid">
+      <section class="card">
+        <h2>What do you need done?</h2>
+        <div class="taskbox">
+          <textarea id="task" placeholder="Plumber ko bolo kal subah aaye, kitchen sink leak hai. 500 se zyada na le."></textarea>
+          <button class="mic" id="mic" title="Say it instead of typing">🎙</button>
+        </div>
+
+        <div class="row">
+          <div>
+            <label for="name">Your name</label>
+            <input id="name" placeholder="Neha" maxlength="40">
+          </div>
+          <div>
+            <label for="their">They speak</label>
+            <select id="their"></select>
+          </div>
+        </div>
+
+        <label for="mine">Tell me the result in</label>
+        <select id="mine"></select>
+
+        <button class="primary" id="go">Make the call</button>
+        <div class="error" id="error"></div>
+        <div class="hint">The call opens as a link. Whoever picks it up hears the assistant and answers by voice.</div>
+      </section>
+
+      <section class="card">
+        <h2>The call</h2>
+        <div id="live"><div class="empty">Nothing yet. Your call will show up here, line by line.</div></div>
+      </section>
+    </div>
+  </div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+let callId = null, timer = null, spoken = false;
+
+async function api(path, options) {
+  const res = await fetch(path, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Something went wrong.');
+  return data;
+}
+
+(async () => {
+  const { langs, ready } = await api('/api/config');
+  for (const [code, name] of Object.entries(langs)) {
+    $('their').add(new Option(name, code));
+    $('mine').add(new Option(name, code));
+  }
+  $('their').value = localStorage.their || 'mr-IN';
+  $('mine').value = localStorage.mine || 'en-IN';
+  $('name').value = localStorage.name || '';
+  if (!ready) $('error').textContent = 'The server has no Sarvam API key yet. Add it to .env and restart.';
+})();
+
+// ---- say the task instead of typing it (Saaras) ----
+let recorder = null;
+$('mic').onclick = async () => {
+  if (recorder) { recorder.stop(); return; }
+  $('error').textContent = '';
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const chunks = [];
+    recorder = new MediaRecorder(stream);
+    recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+    recorder.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop());
+      const type = recorder.mimeType;
+      recorder = null;
+      $('mic').classList.remove('on');
+      $('mic').disabled = true;
+      try {
+        const out = await api('/api/listen', { method: 'POST', headers: { 'Content-Type': type }, body: new Blob(chunks, { type }) });
+        $('task').value = out.text || $('task').value;
+        if (!out.text) $('error').textContent = "I couldn't hear that. Try once more.";
+      } catch (err) { $('error').textContent = err.message; }
+      $('mic').disabled = false;
+    };
+    recorder.start();
+    $('mic').classList.add('on');
+    setTimeout(() => recorder && recorder.stop(), 28000); // Saaras takes up to 30 seconds per request
+  } catch { $('error').textContent = 'I need microphone access for that.'; }
+};
+
+// ---- make the call ----
+$('go').onclick = async () => {
+  $('error').textContent = '';
+  $('go').disabled = true;
+  $('go').textContent = 'Planning the call…';
+  localStorage.their = $('their').value; localStorage.mine = $('mine').value; localStorage.name = $('name').value;
+  try {
+    const call = await api('/api/calls', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task: $('task').value, userName: $('name').value, theirLang: $('their').value, userLang: $('mine').value }),
+    });
+    callId = call.id; spoken = false;
+    render(call);
+    clearInterval(timer);
+    timer = setInterval(poll, 1200);
+  } catch (err) { $('error').textContent = err.message; }
+  $('go').disabled = false;
+  $('go').textContent = 'Make the call';
+};
+
+async function poll() {
+  try {
+    const call = await api('/api/calls/' + callId);
+    render(call);
+    if (call.status === 'done' || call.status === 'failed') clearInterval(timer);
+  } catch (err) { clearInterval(timer); $('error').textContent = err.message; }
+}
+
+const LABEL = { ready: 'Ringing. Waiting for them to pick up', live: 'On the call', wrapping: 'Call ended. Writing it up', done: 'Call finished', failed: 'Something broke' };
+const HEAD = { done: 'Ho gaya.', needs_you: 'Over to you.', not_done: 'Not this time.' };
+
+function render(call) {
+  const link = location.origin + '/call/' + call.id;
+  const dot = call.status === 'live' ? 'live' : call.status === 'done' ? 'done' : '';
+  let html = `<div class="status"><span class="dot ${dot}"></span>${LABEL[call.status] || call.status}</div>`;
+
+  if (call.status === 'ready') {
+    html += `<div class="link"><input readonly value="${esc(link)}" id="link"><button onclick="copyLink()">Copy</button><button onclick="window.open('${esc(link)}','_blank')">Open</button></div>
+      <div class="hint">Open this on the other person's phone, or in a second window to try it yourself.</div>`;
+  }
+
+  html += `<ul class="plan">
+    <li><b>Calling</b>${esc(call.plan.callee)}, in ${esc(call.theirLangName)}</li>
+    <li><b>Goal</b>${esc(call.plan.goal)}</li>
+    ${call.plan.must_get.length ? `<li><b>Find out</b>${esc(call.plan.must_get.join(', '))}</li>` : ''}
+    ${call.plan.limits.length ? `<li><b>Limits</b>${esc(call.plan.limits.join(', '))}</li>` : ''}
+  </ul>`;
+
+  if (call.turns.length) {
+    html += '<div class="talk">' + call.turns.map((t) => `
+      <div class="line ${t.who}">
+        <div class="who">${t.who === 'agent' ? 'Ho Jayega' : esc(call.plan.callee)}</div>
+        <div class="said">${esc(t.text)}</div>
+        ${t.meaning ? `<div class="means">${esc(t.meaning)}</div>` : ''}
+      </div>`).join('') + '</div>';
+  }
+
+  if (call.result) {
+    const r = call.result;
+    html += `<div class="result ${r.status}">
+      <h3>${HEAD[r.status]}</h3>
+      <p>${esc(r.summary)}</p>
+      ${r.facts.length ? '<div class="facts">' + r.facts.map((f) => `<div class="fact"><small>${esc(f.label)}</small>${esc(f.value)}</div>`).join('') + '</div>' : ''}
+      ${r.next_step ? `<p><b>Next:</b> ${esc(r.next_step)}</p>` : ''}
+      ${call.hasAudio ? '<button onclick="hearIt()">▶ Hear it</button>' : ''}
+    </div>`;
+  }
+  if (call.error) html += `<div class="error">${esc(call.error)}</div>`;
+
+  const box = $('live');
+  const atBottom = window.innerHeight + window.scrollY >= document.body.offsetHeight - 80;
+  box.innerHTML = html;
+  if (atBottom && call.turns.length) window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+
+  // Read the result out once, the moment it lands (Bulbul).
+  if (call.status === 'done' && call.hasAudio && !spoken) { spoken = true; hearIt(); }
+}
+
+function copyLink() { navigator.clipboard.writeText($('link').value); }
+function hearIt() { new Audio('/api/calls/' + callId + '/result-audio').play().catch(() => {}); }
+</script>
+</body>
+</html>
