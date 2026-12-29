@@ -46,6 +46,7 @@ textarea:focus, input:focus, select:focus { outline: 2px solid var(--go); outlin
 .mic {
   position: absolute; right: 10px; bottom: 12px; width: 42px; height: 42px; border-radius: 50%;
   border: 1px solid var(--line); background: #fff; cursor: pointer; font-size: 18px;
+  display: grid; place-items: center; color: var(--go);
 }
 .mic.on { background: var(--no); border-color: var(--no); color: #fff; animation: pulse 1.2s infinite; }
 
